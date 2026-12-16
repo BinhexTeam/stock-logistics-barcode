@@ -53,7 +53,11 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
 
         cls.barcode_option_group_out.barcode_guided_mode = False
         cls.barcode_option_group_in.barcode_guided_mode = False
-        cls.partner_agrolite = cls.env.ref("base.res_partner_2")
+        cls.partner_agrolite = cls.env.ref(
+            "base.res_partner_2", raise_if_not_found=False
+        )
+        if not cls.partner_agrolite:
+            cls.partner_agrolite = cls.env["res.partner"].create({"name": "Agrolite"})
         cls.picking_type_in = cls.env.ref("stock.picking_type_in")
         cls.picking_type_in.barcode_option_group_id = cls.barcode_option_group_in
         cls.picking_type_out = cls.env.ref("stock.picking_type_out")
@@ -827,6 +831,116 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
         result = self.wiz_scan_option_guided._group_key(self.test_move_line)
         self.assertEqual(result, 4)
 
+    def test_fill_records_with_move_line_quantity(self):
+        picking = self.env["stock.picking"].create(
+            {
+                "location_id": self.stock_location.id,
+                "location_dest_id": self.customer_location.id,
+                "partner_id": self.partner_agrolite.id,
+                "picking_type_id": self.picking_type_out.id,
+                "move_ids": [
+                    Command.create(
+                        {
+                            "name": self.product_wo_tracking.name,
+                            "product_id": self.product_wo_tracking.id,
+                            "product_uom_qty": 3,
+                            "product_uom": self.product_wo_tracking.uom_id.id,
+                            "location_id": self.stock_location.id,
+                            "location_dest_id": self.customer_location.id,
+                        }
+                    )
+                ],
+            }
+        )
+        self.env["stock.quant"].create(
+            {
+                "product_id": self.product_wo_tracking.id,
+                "location_id": self.stock_location.id,
+                "quantity": 2.0,
+            }
+        )
+        picking.action_confirm()
+        picking.action_assign()
+        self.assertEqual(len(picking.move_line_ids), 1)
+        move_line = picking.move_line_ids
+        self.assertEqual(move_line.quantity, 2.0)
+        self.assertFalse(move_line.picked)
+
+        action = picking.action_barcode_scan()
+        wiz = self.ScanReadPicking.browse(action["res_id"])
+        todo_line = wiz.todo_line_ids.filtered(lambda line: not line.is_extra_line)
+        self.assertEqual(len(todo_line), 1)
+        self.assertEqual(todo_line.product_uom_qty, 2.0)
+        self.assertEqual(todo_line.product_qty_reserved, 2.0)
+        self.assertEqual(todo_line.qty_picked, 0.0)
+        self.assertEqual(todo_line.qty_picked_rest, 2.0)
+
+    def test_update_fill_record_values_move_line_grouping(self):
+        uom_dozen = self.env.ref("uom.product_uom_dozen")
+        self.env["stock.quant"].create(
+            {
+                "product_id": self.product_wo_tracking.id,
+                "location_id": self.stock_location.id,
+                "quantity": 100.0,
+            }
+        )
+        picking = self.env["stock.picking"].create(
+            {
+                "location_id": self.stock_location.id,
+                "location_dest_id": self.customer_location.id,
+                "partner_id": self.partner_agrolite.id,
+                "picking_type_id": self.picking_type_out.id,
+                "move_ids": [
+                    Command.create(
+                        {
+                            "name": self.product_wo_tracking.name,
+                            "product_id": self.product_wo_tracking.id,
+                            "product_uom_qty": 3,
+                            "product_uom": uom_dozen.id,
+                            "location_id": self.stock_location.id,
+                            "location_dest_id": self.customer_location.id,
+                        }
+                    )
+                ],
+            }
+        )
+        move = picking.move_ids
+        move_lines = self.env["stock.move.line"].create(
+            [
+                {
+                    "move_id": move.id,
+                    "picking_id": picking.id,
+                    "product_id": self.product_wo_tracking.id,
+                    "product_uom_id": uom_dozen.id,
+                    "location_id": self.stock_location.id,
+                    "location_dest_id": self.customer_location.id,
+                    "quantity": 1.0,
+                },
+                {
+                    "move_id": move.id,
+                    "picking_id": picking.id,
+                    "product_id": self.product_wo_tracking.id,
+                    "product_uom_id": uom_dozen.id,
+                    "location_id": self.stock_location.id,
+                    "location_dest_id": self.customer_location.id,
+                    "quantity": 2.0,
+                },
+            ]
+        )
+        self.assertEqual(move_lines.mapped("quantity_product_uom"), [12.0, 24.0])
+        wiz = self.ScanReadPicking.create(
+            {
+                "option_group_id": self.option_group10.id,
+                "picking_id": picking.id,
+            }
+        )
+        vals = wiz._prepare_fill_record_values(move_lines[0], 0)
+        vals = wiz._update_fill_record_values(move_lines[1], vals)
+        self.assertEqual(vals["uom_id"], uom_dozen.id)
+        self.assertEqual(vals["product_uom_qty"], 3.0)
+        self.assertEqual(vals["product_qty_reserved"], 36.0)
+        self.assertEqual(vals["line_ids"], [(6, 0, move_lines.ids)])
+
     def test_update_fill_record_values(self):
         vals = {
             "is_stock_move_line_origin": False,
@@ -840,6 +954,7 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
         )
         self.assertIsInstance(result, dict)
         self.assertEqual(result["product_uom_qty"], 1)
+        self.assertEqual(result["product_qty_reserved"], 100)
         vals.update(
             {
                 "is_stock_move_line_origin": True,
@@ -849,3 +964,5 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
             self.test_move_line, vals
         )
         self.assertIsInstance(result, dict)
+        self.assertEqual(result["product_uom_qty"], 21)
+        self.assertEqual(result["product_qty_reserved"], 120)

@@ -900,7 +900,7 @@ class WizStockBarcodesReadPicking(models.TransientModel):
                     "package_id": line.package_id.id,
                     "result_package_id": line.result_package_id.id,
                     "uom_id": line.product_uom_id.id,
-                    "product_uom_qty": line.move_id.product_uom_qty,
+                    "product_uom_qty": line.quantity,
                     "product_qty_reserved": line.quantity_product_uom,
                     "line_ids": [(6, 0, line.ids)],
                     "stock_move_ids": [(6, 0, line.move_id.ids)],
@@ -932,8 +932,8 @@ class WizStockBarcodesReadPicking(models.TransientModel):
 
     def _update_fill_record_values(self, line, vals):
         if vals["is_stock_move_line_origin"]:
-            vals["product_uom_qty"] += line.quantity_product_uom
-            vals["product_qty_reserved"] += line.quantity
+            vals["product_uom_qty"] += line.quantity
+            vals["product_qty_reserved"] += line.quantity_product_uom
             vals["line_ids"][0][2].append(line.id)
             vals["stock_move_ids"][0][2].append(line.move_id.id)
         else:
