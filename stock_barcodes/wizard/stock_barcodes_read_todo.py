@@ -103,12 +103,13 @@ class WizStockBarcodesReadTodo(models.TransientModel):
         self.wiz_barcode_id.determine_todo_action()
 
     def action_reset_lines(self):
+        wiz_barcode = self.wiz_barcode_id
         self.state = "pending"
         self.line_ids.barcode_scan_state = "pending"
         self.line_ids.qty_picked = 0.0
-        self.wiz_barcode_id.action_clean_values()
-        self.wiz_barcode_id.fill_todo_records()
-        self.wiz_barcode_id.determine_todo_action()
+        wiz_barcode.action_clean_values()
+        wiz_barcode.fill_todo_records()
+        wiz_barcode.determine_todo_action()
 
     def action_back_line(self):
         if self.position_index > 0:
@@ -128,26 +129,48 @@ class WizStockBarcodesReadTodo(models.TransientModel):
     @api.depends(
         "line_ids",
         "line_ids.qty_picked",
-        "line_ids.quantity_product_uom",
+        "line_ids.quantity",
         "line_ids.barcode_scan_state",
         "qty_picked",
         "product_uom_qty",
     )
     def _compute_state(self):
         for rec in self:
-            if float_compare(
-                rec.qty_picked,
-                rec.product_uom_qty,
-                precision_rounding=rec.uom_id.rounding,
-            ) > -1 or (
+            rounding = rec.uom_id.rounding or rec.product_id.uom_id.rounding or 0.01
+            target_moves_qty = sum(
+                rec.wiz_barcode_id._get_move_target_qty(sm)
+                for sm in rec.stock_move_ids
+            )
+            picked_moves_qty = sum(
+                sm._sum_ml_qty_picked() for sm in rec.stock_move_ids
+            )
+            if (
+                float_compare(rec.product_uom_qty, 0.0, precision_rounding=rounding) > 0
+                and float_compare(
+                    rec.qty_picked,
+                    rec.product_uom_qty,
+                    precision_rounding=rounding,
+                )
+                > -1
+            ) or (
                 rec.wiz_barcode_id.option_group_id.source_pending_moves
                 == "move_line_ids"
                 and rec.line_ids
                 and (
-                    sum(rec.stock_move_ids.mapped("quantity"))
-                    >= sum(rec.stock_move_ids.mapped("product_uom_qty"))
-                    or not any(
-                        ln.barcode_scan_state == "pending" for ln in rec.line_ids
+                    (
+                        float_compare(
+                            target_moves_qty, 0.0, precision_rounding=rounding
+                        )
+                        > 0
+                        and float_compare(
+                            picked_moves_qty,
+                            target_moves_qty,
+                            precision_rounding=rounding,
+                        )
+                        >= 0
+                    )
+                    or all(
+                        ln.barcode_scan_state == "done_forced" for ln in rec.line_ids
                     )
                 )
             ):

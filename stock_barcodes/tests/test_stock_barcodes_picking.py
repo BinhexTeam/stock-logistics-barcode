@@ -195,7 +195,7 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
             lambda x: x.product_id == self.product_tracking and x.lot_id
         )
         self.assertEqual(sml.lot_id, self.lot_1)
-        self.assertEqual(sml.quantity, 1.0)
+        self.assertEqual(sml.qty_picked, 1.0)
         self.action_barcode_scanned(wiz_scan_picking, "8433281006850")
         stock_move = sml.move_id
         self.assertEqual(sum(stock_move.move_line_ids.mapped("qty_picked")), 1.0)
@@ -249,12 +249,12 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
             wiz_barcode_id=self.wiz_scan_picking.id, picking_id=self.picking_out_01.id
         )
         candidate_wiz.with_context(force_create_move=True).action_lock_picking()
-        self.assertEqual(self.picking_out_01.move_ids.quantity, 2)
+        self.assertEqual(self.picking_out_01.move_ids._sum_ml_qty_picked(), 2)
         self.wiz_scan_picking.product_qty = 2
         self.wiz_scan_picking.with_context(
             force_create_move=True, no_increase_qty_picked=True
         ).action_confirm()
-        self.assertEqual(self.picking_out_01.move_ids.quantity, 2)
+        self.assertEqual(self.picking_out_01.move_ids._sum_ml_qty_picked(), 2)
 
         # Picking out 3 is in confirmed state, so until confirmed moves has
         # not been activated candidate pickings is 2
@@ -870,10 +870,12 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
         wiz = self.ScanReadPicking.browse(action["res_id"])
         todo_line = wiz.todo_line_ids.filtered(lambda line: not line.is_extra_line)
         self.assertEqual(len(todo_line), 1)
-        self.assertEqual(todo_line.product_uom_qty, 2.0)
+        # 1-step outgoing (no move_orig_ids): total shows move demand (3.0)
+        # while reserved stays 2.0.
+        self.assertEqual(todo_line.product_uom_qty, 3.0)
         self.assertEqual(todo_line.product_qty_reserved, 2.0)
         self.assertEqual(todo_line.qty_picked, 0.0)
-        self.assertEqual(todo_line.qty_picked_rest, 2.0)
+        self.assertEqual(todo_line.qty_picked_rest, 3.0)
 
     def test_update_fill_record_values_move_line_grouping(self):
         uom_dozen = self.env.ref("uom.product_uom_dozen")
@@ -964,5 +966,7 @@ class TestStockBarcodesPicking(TestCommonStockBarcodes):
             self.test_move_line, vals
         )
         self.assertIsInstance(result, dict)
-        self.assertEqual(result["product_uom_qty"], 21)
+        # test_move_line shares stock_move_assigned1 already in stock_move_ids,
+        # so its move target_qty is not double-counted while reserved accumulates.
+        self.assertEqual(result["product_uom_qty"], 1)
         self.assertEqual(result["product_qty_reserved"], 120)

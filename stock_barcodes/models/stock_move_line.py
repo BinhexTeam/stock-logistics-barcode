@@ -1,6 +1,7 @@
 # Copyright 2019 Sergio Teruel <sergio.teruel@tecnativa.com>
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 from odoo import api, fields, models
+from odoo.tools.float_utils import float_compare
 
 
 class StockMoveLine(models.Model):
@@ -14,17 +15,22 @@ class StockMoveLine(models.Model):
         readonly=False,
         store=True,
     )
-    qty_picked = fields.Float(compute="_compute_qty_picked", store=True)
 
-    @api.depends("picked", "quantity")
-    def _compute_qty_picked(self):
-        for line in self:
-            line.qty_picked = line.quantity if line.picked else 0
-
-    @api.depends("qty_picked", "quantity_product_uom")
+    @api.depends("qty_picked", "quantity", "product_uom_id")
     def _compute_barcode_scan_state(self):
         for line in self:
-            if line.qty_picked >= line.quantity_product_uom:
+            rounding = (
+                line.product_uom_id.rounding
+                or line.product_id.uom_id.rounding
+                or 0.01
+            )
+            if (
+                float_compare(line.quantity, 0.0, precision_rounding=rounding) > 0
+                and float_compare(
+                    line.qty_picked, line.quantity, precision_rounding=rounding
+                )
+                >= 0
+            ):
                 line.barcode_scan_state = "done"
             else:
                 line.barcode_scan_state = "pending"

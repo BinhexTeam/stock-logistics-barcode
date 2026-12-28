@@ -139,17 +139,87 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             "qty_picked"
         ).sorted(key=lambda sml: (sml.write_date, sml.create_date), reverse=True)
 
-    @api.depends("picking_id.move_line_ids.qty_picked")
+    def _get_move_target_qty(self, move):
+        """Return target/maximum scanner quantity for ``move`` in ``move.product_uom``.
+
+        - 2-step Delivery (outgoing move with ``move_orig_ids``): quantity
+          prepared in completed origin pick move(s), net of already-completed
+          sibling delivery moves from the same origin, capped at move demand.
+        - Pick (internal), 1-step Delivery (outgoing without origin moves), and
+          other operations: the move demand (``product_uom_qty``).
+        """
+        if move.picking_id.picking_type_code == "outgoing" and move.move_orig_ids:
+            rounding = (
+                move.product_uom.rounding or move.product_id.uom_id.rounding or 0.01
+            )
+            all_orig_moves = (
+                move.move_orig_ids | move.move_orig_ids.move_dest_ids.move_orig_ids
+            )
+            done_orig_moves = all_orig_moves.filtered(lambda m: m.state == "done")
+            if done_orig_moves:
+                picked_in_orig = sum(
+                    orig.product_uom._compute_quantity(
+                        orig.quantity, move.product_uom, round=False
+                    )
+                    for orig in done_orig_moves
+                )
+                sibling_done_moves = done_orig_moves.move_dest_ids.filtered(
+                    lambda m: m.id != move.id and m.state == "done"
+                )
+                already_delivered = sum(
+                    sib.product_uom._compute_quantity(
+                        sib.quantity, move.product_uom, round=False
+                    )
+                    for sib in sibling_done_moves
+                )
+                target = float_round(
+                    picked_in_orig - already_delivered,
+                    precision_rounding=rounding,
+                )
+                return min(max(target, 0.0), move.product_uom_qty)
+            reserved = sum(
+                ml.product_uom_id._compute_quantity(
+                    ml.quantity, move.product_uom, round=False
+                )
+                for ml in move.move_line_ids
+            )
+            return min(
+                max(float_round(reserved, precision_rounding=rounding), 0.0),
+                move.product_uom_qty,
+            )
+        return move.product_uom_qty
+
+    def _is_overpick_blocked(self):
+        picking_type_code = self.picking_type_code or self.picking_id.picking_type_code
+        return (
+            picking_type_code in ("internal", "outgoing")
+            and self.option_group_id.code != "REL"
+        )
+
+    def action_force_done(self):
+        if self._is_overpick_blocked():
+            res = self.with_context(force_create_move=False).action_confirm()
+            self.visible_force_done = False
+            return res
+        return super().action_force_done()
+
+    @api.depends(
+        "picking_id",
+        "picking_id.move_ids.state",
+        "picking_id.move_ids.product_uom_qty",
+        "picking_id.move_line_ids.qty_picked",
+        "product_id",
+    )
     def _compute_total_product(self):
         self.total_product_uom_qty = 0.0
         self.total_product_qty_done = 0.0
         for rec in self:
             product_moves = rec.picking_id.move_ids.filtered(
-                lambda ln: ln.product_id.ids == self.product_id.ids
+                lambda ln, r=rec: ln.product_id.ids == r.product_id.ids
                 and ln.state != "cancel"
             )
             for line in product_moves:
-                rec.total_product_uom_qty += line.product_uom_qty
+                rec.total_product_uom_qty += rec._get_move_target_qty(line)
                 rec.total_product_qty_done += line._sum_ml_qty_picked()
 
     @api.depends("location_id", "product_id", "lot_id")
@@ -376,7 +446,7 @@ class WizStockBarcodesReadPicking(models.TransientModel):
     def action_manual_entry(self):
         result = super().action_manual_entry()
         if result:
-            self.action_done()
+            self.with_context(no_increase_qty_picked=True).action_done()
         return result
 
     def _prepare_move_line_values(self, candidate_move, available_qty):
@@ -398,7 +468,9 @@ class WizStockBarcodesReadPicking(models.TransientModel):
         vals = {
             "picking_id": picking.id,
             "move_id": candidate_move.id,
+            "quantity": available_qty,
             "qty_picked": available_qty,
+            "picked": bool(available_qty),
             "product_uom_id": candidate_move.product_uom.id or self.product_id.uom_id.id
             if not self.packaging_id
             else self.packaging_id.product_uom_id.id,
@@ -407,10 +479,11 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             "location_dest_id": self.location_dest_id.id,
             "lot_id": self.lot_id.id,
             "lot_name": self.lot_id.name,
-            "barcode_scan_state": "done_forced",
             "package_id": self.package_id.id,
             "result_package_id": self.result_package_id.id,
         }
+        if self.env.context.get("force_create_move"):
+            vals["barcode_scan_state"] = "done_forced"
         if self.owner_id:
             vals["owner_id"] = self.owner_id.id
         return vals
@@ -552,13 +625,22 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             )(moves_todo)
         except AttributeError:
             return False
+        context = self.env.context
+        is_no_increase = bool(context.get("no_increase_qty_picked", False)) or bool(
+            self.manual_entry
+        )
         sml_vals = {}
         candidate_lines = self._get_candidate_stock_move_lines(moves_todo, sml_vals)
-        lines = candidate_lines.filtered(
-            lambda line: (
-                line.lot_id == self.lot_id and line.barcode_scan_state == "pending"
+        if is_no_increase:
+            # Manual / +N sets an absolute total across all matching lines of the
+            # card (including lines already marked done).
+            lines = candidate_lines.filtered(lambda ln: ln.lot_id == self.lot_id)
+        else:
+            lines = candidate_lines.filtered(
+                lambda line: (
+                    line.lot_id == self.lot_id and line.barcode_scan_state == "pending"
+                )
             )
-        )
         # Check if exists lines with lot created if product has tracking serial
         if self.product_id.tracking == "serial":
             serial_lines = self.picking_id.move_line_ids.filtered(
@@ -601,34 +683,72 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             if candidate_domain:
                 lines = lines.filtered_domain(candidate_domain)
         available_qty = self.product_qty
-        max_quantity = sum(
-            sm.product_uom_qty
-            - (sm.quantity if sm.quantity != sm.product_uom_qty else 0)
+        target_uom = (
+            lines[:1].product_uom_id
+            or moves_todo[:1].product_uom
+            or self.product_id.uom_id
+        )
+        rounding = target_uom.rounding or 0.01
+        target_qty = sum(
+            sm.product_uom._compute_quantity(
+                self._get_move_target_qty(sm), target_uom, round=False
+            )
             for sm in moves_todo
         )
-        if (
-            not self.option_group_id.code == "REL"
-            and not self.env.context.get("force_create_move", False)
-            and not self.env.context.get("manual_picking", False)
-            and float_compare(
-                available_qty,
-                max_quantity,
-                precision_rounding=self.product_id.uom_id.rounding,
+        already_picked = sum(
+            sm.product_uom._compute_quantity(
+                sm._sum_ml_qty_picked(), target_uom, round=False
             )
-            > 0
+            for sm in moves_todo
+        )
+        if is_no_increase:
+            replaced_picked = sum(
+                ln.product_uom_id._compute_quantity(
+                    ln.qty_picked, target_uom, round=False
+                )
+                for ln in lines
+            )
+            resulting_qty = (already_picked - replaced_picked) + available_qty
+            exceeds_max = (
+                float_compare(resulting_qty, target_qty, precision_rounding=rounding)
+                > 0
+            )
+        else:
+            max_quantity = max(target_qty - already_picked, 0.0)
+            exceeds_max = (
+                float_compare(available_qty, max_quantity, precision_rounding=rounding)
+                > 0
+            )
+        overpick_blocked = self._is_overpick_blocked()
+        if exceeds_max and (
+            overpick_blocked
+            or (
+                self.option_group_id.code != "REL"
+                and not context.get("force_create_move", False)
+                and not context.get("manual_picking", False)
+            )
         ):
             self._set_messagge_info(
                 "more_match", _("Quantities scanned are higher than necessary.")
             )
-            self.visible_force_done = True
+            self.visible_force_done = not overpick_blocked
             self._set_focus_on_qty_input("product_qty")
             return False
         move_lines_dic = {}
-        context = self.env.context
         for line in lines:
-            if line.quantity_product_uom and len(lines) > 1:
+            line_rounding = (
+                line.product_uom_id.rounding
+                or line.product_id.uom_id.rounding
+                or 0.01
+            )
+            if is_no_increase and len(lines) > 1:
+                if line == lines[-1]:
+                    assigned_qty = available_qty
+                else:
+                    assigned_qty = min(max(line.quantity, 0.0), available_qty)
+            elif line.quantity_product_uom and len(lines) > 1:
                 assigned_qty = min(
-                    max(line.quantity_product_uom - line.quantity, 0.0), available_qty
+                    max(line.quantity - line.qty_picked, 0.0), available_qty
                 )
             else:
                 assigned_qty = available_qty
@@ -639,19 +759,30 @@ class WizStockBarcodesReadPicking(models.TransientModel):
                 and self.result_package_id == self.package_id
             ):
                 qty_picked = assigned_qty
-            elif context.get("no_increase_qty_picked", False) and assigned_qty > 0:
-                # Do not increase the quantity, if the quantity is > 0
+            elif is_no_increase:
+                # Replace quantity with absolute value (including 0 on trailing lines)
                 qty_picked = assigned_qty
             else:
                 qty_picked = line.qty_picked + assigned_qty
             sml_vals.update(
                 {
                     "qty_picked": qty_picked,
-                    "quantity": qty_picked,
                     "result_package_id": self.result_package_id.id,
                 }
             )
-            # Add or remove result_pselfackage_id
+            # Only grow line.quantity when picking exceeds current reservation;
+            # never shrink line.quantity on partial scans (stock_move_line_qty_picked
+            # reconciles quantity = qty_picked on move _action_done).
+            if (
+                float_compare(
+                    qty_picked, line.quantity, precision_rounding=line_rounding
+                )
+                > 0
+            ):
+                sml_vals["quantity"] = qty_picked
+            else:
+                sml_vals.pop("quantity", None)
+            # Add or remove result_package_id
             package_qty_available = sum(
                 self.package_id.quant_ids.filtered(
                     lambda q: q.lot_id == self.lot_id
@@ -663,7 +794,12 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             elif line.result_package_id == line.package_id:
                 sml_vals.update({"result_package_id": False})
             self._update_stock_move_line(line, sml_vals)
-            if line.qty_picked >= line.quantity:
+            if (
+                float_compare(
+                    line.qty_picked, line.quantity, precision_rounding=line_rounding
+                )
+                >= 0
+            ):
                 line.barcode_scan_state = "done"
             elif self.env.context.get("done_forced"):
                 line.barcode_scan_state = "done_forced"
@@ -671,10 +807,11 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             if assigned_qty:
                 move_lines_dic[line.id] = assigned_qty
             if (
-                float_compare(
+                not is_no_increase
+                and float_compare(
                     available_qty,
                     0.0,
-                    precision_rounding=line.product_id.uom_id.rounding,
+                    precision_rounding=line_rounding,
                 )
                 < 1
             ):
@@ -756,7 +893,7 @@ class WizStockBarcodesReadPicking(models.TransientModel):
         sml.move_id = new_move
 
     def update_fields_after_process_stock(self, moves):
-        self.picking_product_qty = sum(moves.mapped("quantity"))
+        self.picking_product_qty = sum(sm._sum_ml_qty_picked() for sm in moves)
 
     def _candidate_picking_selected(self):
         if len(self.candidate_picking_ids) == 1:
@@ -892,6 +1029,14 @@ class WizStockBarcodesReadPicking(models.TransientModel):
             package_product_dic = self._get_all_products_quantities_in_package(
                 line.package_id
             )
+            if line.move_id and not self.env.context.get("split_move_across_keys"):
+                target_uom_qty = line.move_id.product_uom._compute_quantity(
+                    self._get_move_target_qty(line.move_id),
+                    line.product_uom_id,
+                    round=False,
+                )
+            else:
+                target_uom_qty = line.quantity
             vals.update(
                 {
                     "location_id": line.location_id.id,
@@ -900,7 +1045,7 @@ class WizStockBarcodesReadPicking(models.TransientModel):
                     "package_id": line.package_id.id,
                     "result_package_id": line.result_package_id.id,
                     "uom_id": line.product_uom_id.id,
-                    "product_uom_qty": line.quantity,
+                    "product_uom_qty": target_uom_qty,
                     "product_qty_reserved": line.quantity_product_uom,
                     "line_ids": [(6, 0, line.ids)],
                     "stock_move_ids": [(6, 0, line.move_id.ids)],
@@ -918,11 +1063,11 @@ class WizStockBarcodesReadPicking(models.TransientModel):
                         line.move_line_ids[:1] or line
                     ).location_dest_id.id,
                     "uom_id": line.product_uom.id,
-                    "product_uom_qty": line.product_uom_qty,
+                    "product_uom_qty": self._get_move_target_qty(line),
                     "product_qty_reserved": line.move_line_ids
                     # TODO: Use reserved_qty or reserved_uom_qty
                     and sum(line.move_line_ids.mapped("qty_picked"))
-                    or line.product_uom_qty,
+                    or self._get_move_target_qty(line),
                     "line_ids": [(6, 0, line.move_line_ids.ids)],
                     "stock_move_ids": [(6, 0, line.ids)],
                     "is_stock_move_line_origin": False,
@@ -932,17 +1077,31 @@ class WizStockBarcodesReadPicking(models.TransientModel):
 
     def _update_fill_record_values(self, line, vals):
         if vals["is_stock_move_line_origin"]:
-            vals["product_uom_qty"] += line.quantity
+            if line.move_id and not self.env.context.get("split_move_across_keys"):
+                if line.move_id.id not in vals["stock_move_ids"][0][2]:
+                    target_uom_qty = line.move_id.product_uom._compute_quantity(
+                        self._get_move_target_qty(line.move_id),
+                        line.product_uom_id,
+                        round=False,
+                    )
+                    vals["product_uom_qty"] += target_uom_qty
+                    vals["stock_move_ids"][0][2].append(line.move_id.id)
+            else:
+                vals["product_uom_qty"] += line.quantity
+                if (
+                    line.move_id
+                    and line.move_id.id not in vals["stock_move_ids"][0][2]
+                ):
+                    vals["stock_move_ids"][0][2].append(line.move_id.id)
             vals["product_qty_reserved"] += line.quantity_product_uom
             vals["line_ids"][0][2].append(line.id)
-            vals["stock_move_ids"][0][2].append(line.move_id.id)
         else:
-            vals["product_uom_qty"] += line.product_uom_qty
+            vals["product_uom_qty"] += self._get_move_target_qty(line)
             vals["product_qty_reserved"] += (
                 line.move_line_ids
                 # TODO: Use reserved_qty or reserved_uom_qty
                 and sum(line.move_line_ids.mapped("quantity"))
-                or line.product_uom_qty
+                or self._get_move_target_qty(line)
             )
             vals["line_ids"][0][2].extend(line.move_line_ids.ids)
             vals["stock_move_ids"][0][2].extend(line.ids)
@@ -964,32 +1123,82 @@ class WizStockBarcodesReadPicking(models.TransientModel):
         position = 0
         move_qty_dic = defaultdict(float)
         is_stock_move_line_origin = lines_list[0]._name == "stock.move.line"
+        move_keys = defaultdict(set)
+        move_reserved_qty = defaultdict(float)
+        if is_stock_move_line_origin:
+            for lines in lines_list:
+                for line in lines:
+                    if line.move_id:
+                        move_keys[line.move_id].add(self._group_key(line))
+                        move_reserved_qty[line.move_id] += (
+                            line.product_uom_id._compute_quantity(
+                                line.quantity, line.move_id.product_uom, round=False
+                            )
+                        )
+        show_extra_cards = bool(self.option_group_id.show_pending_moves)
         for lines in lines_list:
             for line in lines:
                 key = self._group_key(line)
+                use_line_qty = False
+                if is_stock_move_line_origin and line.move_id:
+                    if len(move_keys[line.move_id]) > 1:
+                        use_line_qty = True
+                    elif (
+                        show_extra_cards
+                        and line.move_id.barcode_backorder_action == "pending"
+                    ):
+                        # When guided/show_pending_moves renders an extra card for
+                        # the unreserved remainder, keep reserved qty on this card
+                        # so reserved + extra == target_qty without double counting.
+                        m_target = self._get_move_target_qty(line.move_id)
+                        m_rounding = (
+                            line.move_id.product_uom.rounding
+                            or line.move_id.product_id.uom_id.rounding
+                            or 0.01
+                        )
+                        if (
+                            float_compare(
+                                m_target,
+                                move_reserved_qty[line.move_id],
+                                precision_rounding=m_rounding,
+                            )
+                            > 0
+                        ):
+                            use_line_qty = True
+                wiz_ctx = self.with_context(split_move_across_keys=use_line_qty)
                 if key not in todo_vals:
-                    todo_vals[key] = self._prepare_fill_record_values(line, position)
+                    todo_vals[key] = wiz_ctx._prepare_fill_record_values(line, position)
                     position += 1
                 else:
-                    todo_vals[key] = self._update_fill_record_values(
+                    todo_vals[key] = wiz_ctx._update_fill_record_values(
                         line, todo_vals[key]
                     )
                 if is_stock_move_line_origin:
-                    move_qty_dic[line.move_id] += max(
-                        line.quantity_product_uom, line.quantity
+                    move_qty_dic[line.move_id] += (
+                        line.product_uom_id._compute_quantity(
+                            line.quantity, line.move_id.product_uom, round=False
+                        )
+                        if line.move_id
+                        else line.quantity
                     )
                 else:
-                    move_qty_dic[line] += max(line.product_uom_qty, line.quantity)
+                    move_qty_dic[line] += max(
+                        self._get_move_target_qty(line), line.quantity
+                    )
         for move in self.get_moves():
             qty = move_qty_dic[move]
+            target_qty = self._get_move_target_qty(move)
             if (
                 move.barcode_backorder_action == "pending"
-                and move.product_uom_qty > qty
+                and float_compare(
+                    target_qty, qty, precision_rounding=move.product_uom.rounding
+                )
+                > 0
             ):
                 vals = self._prepare_fill_record_values(move, position)
                 vals.update(
                     {
-                        "product_uom_qty": move.product_uom_qty - qty,
+                        "product_uom_qty": target_qty - qty,
                         "product_qty_reserved": 0.0,
                         "line_ids": False,
                         "is_extra_line": True,
@@ -1103,6 +1312,7 @@ class WizStockBarcodesReadPicking(models.TransientModel):
 
         # Asignar picking y preparar candidatos
         self.picking_id = picking
+        self.picking_type_code = picking.picking_type_code
         self._set_candidate_pickings(picking)
 
         # Refrescar “to-do” y guided step (esto es lo que hace que se “marque” y se vea)
